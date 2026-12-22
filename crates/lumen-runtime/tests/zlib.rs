@@ -90,3 +90,33 @@ fn raw_and_zlib_honor_preset_dictionary() {
         panic!("{name}: {message}");
     }
 }
+
+#[test]
+fn zlib_dictionary_id_covers_the_full_dictionary() {
+    let mut rt = Runtime::new();
+    // Node v24.21.0 fixtures. The 40000-byte dictionary is larger than the
+    // 32 KiB window, and DICTID is Adler-32 of the whole dictionary.
+    let source = r#"
+        const z = require("node:zlib");
+        const dictionary = Buffer.alloc(40000);
+        for (let i = 0; i < dictionary.length; i++) dictionary[i] = (i * 17 + 3) & 255;
+        const data = Buffer.from("7072656669782dc2a7c2b8c389c39ac3abc3bc0d1e2f40516273c284c295c2a6c2b7c388c399c3aac3bb0c1d2e3f506172c283c294c2a5c2b6c387c398c3a9c3ba0b1c2d3e2d737566666978", "hex");
+        const nodeWrapped = Buffer.from("78bb9848d4242b284a4dcbacd03db4fcd08ec39d87671d5e7d780fd4a3875a0e4d3db4ecd0f6c31d87671e5e757837d4c3879a0f4d39b4f4d0b6c3ed87671c5e797817c8e3bac5a569699915002d55281a", "hex");
+        const nodeRaw = Buffer.from("2b284a4dcbacd03db4fcd08ec39d87671d5e7d780fd4a3875a0e4d3db4ecd0f6c31d87671e5e757837d4c3879a0f4d39b4f4d0b6c3ed87671c5e797817c8e3bac5a56969991500", "hex");
+        if (z.inflateSync(nodeWrapped, { dictionary }).compare(data) !== 0)
+            throw new Error("inflateSync rejected a Node stream with a dictionary over 32 KiB");
+        if (z.inflateRawSync(nodeRaw, { dictionary }).compare(data) !== 0)
+            throw new Error("inflateRawSync rejected a Node raw stream with a dictionary over 32 KiB");
+        const wrapped = z.deflateSync(data, { dictionary });
+        if (wrapped.subarray(2, 6).toString("hex") !== "9848d424")
+            throw new Error("deflateSync DICTID is not Adler-32 of the full dictionary");
+        if (z.inflateSync(wrapped, { dictionary }).compare(data) !== 0)
+            throw new Error("deflateSync with a dictionary over 32 KiB did not round trip");
+        const raw = z.deflateRawSync(data, { dictionary });
+        if (z.inflateRawSync(raw, { dictionary }).compare(data) !== 0)
+            throw new Error("deflateRawSync with a dictionary over 32 KiB did not round trip");
+    "#;
+    if let Completion::Throw { name, message } = rt.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+}

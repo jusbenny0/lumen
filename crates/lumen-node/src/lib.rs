@@ -1313,34 +1313,40 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     Ok(ctx.new_native_fn(
         &format!("{name}Sync"), 2, std::rc::Rc::new(move |ctx, _, args| {
             let input = args.first().unwrap_or(&Value::Undefined);
-            let converted;
-            let bytes = if let Some(bytes) = ctx.uint8array_bytes(input) {
-                bytes.into_owned()
+            // Convert first. Conversion can run user code, including another
+            // compression call, so no byte borrow may be live across `invoke`.
+            // After that, `uint8array_bytes` can borrow the input and the
+            // dictionary together for the codec.
+            let converted_input;
+            let input_value = if ctx.uint8array_bytes(input).is_some() {
+                input.clone()
             } else {
-                converted = ctx.invoke(convert.clone(), Value::Undefined, std::slice::from_ref(input))?;
-                let Some(bytes) = ctx.uint8array_bytes(&converted) else {
+                converted_input =
+                    ctx.invoke(convert.clone(), Value::Undefined, std::slice::from_ref(input))?;
+                if ctx.uint8array_bytes(&converted_input).is_none() {
                     return Err(ctx.make_error("TypeError", "zlib expects a Buffer/TypedArray"));
-                };
-                bytes.into_owned()
+                }
+                converted_input.clone()
             };
-            let dictionary = match args.get(1) {
-                None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
+            let converted_dict;
+            let dict_value = match args.get(1) {
+                None | Some(Value::Undefined) | Some(Value::Null) => None,
                 Some(value) => {
-                    if let Some(bytes) = ctx.uint8array_bytes(value) {
-                        bytes.into_owned()
+                    if ctx.uint8array_bytes(value).is_some() {
+                        Some(value.clone())
                     } else {
-                        let converted = ctx.invoke(
+                        converted_dict = ctx.invoke(
                             convert.clone(),
                             Value::Undefined,
                             std::slice::from_ref(value),
                         )?;
-                        let Some(bytes) = ctx.uint8array_bytes(&converted) else {
+                        if ctx.uint8array_bytes(&converted_dict).is_none() {
                             return Err(ctx.make_error(
                                 "TypeError",
                                 "zlib dictionary must be a Buffer/TypedArray",
                             ));
-                        };
-                        bytes.into_owned()
+                        }
+                        Some(converted_dict.clone())
                     }
                 }
             };
@@ -1348,7 +1354,31 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
                 static OUTPUT: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
             }
             let mut out = OUTPUT.take();
-            if let Err(e) = codec(&bytes, &dictionary, &mut out) {
+            if ctx.uint8array_bytes(&input_value).is_none() {
+                return Err(ctx.make_error("TypeError", "zlib expects a Buffer/TypedArray"));
+            }
+            if dict_value
+                .as_ref()
+                .is_some_and(|value| ctx.uint8array_bytes(value).is_none())
+            {
+                return Err(ctx.make_error(
+                    "TypeError",
+                    "zlib dictionary must be a Buffer/TypedArray",
+                ));
+            }
+            let codec_result = {
+                let bytes = ctx
+                    .uint8array_bytes(&input_value)
+                    .unwrap_or(std::borrow::Cow::Borrowed(&[]));
+                let dictionary = match &dict_value {
+                    None => std::borrow::Cow::Borrowed(&[][..]),
+                    Some(value) => ctx
+                        .uint8array_bytes(value)
+                        .unwrap_or(std::borrow::Cow::Borrowed(&[])),
+                };
+                codec(&bytes, &dictionary, &mut out)
+            };
+            if let Err(e) = codec_result {
                 return Err(ctx.make_error("Error", e));
             }
             // Transfer large allocations into the Buffer. Only small

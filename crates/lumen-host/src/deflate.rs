@@ -1506,10 +1506,12 @@ pub fn zlib_compress_into(data: &[u8], out: &mut Vec<u8>) {
 
 pub fn zlib_compress_into_dict(data: &[u8], dictionary: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    let dictionary = window_dictionary(dictionary);
+    // DICTID is Adler-32 of the whole preset dictionary. Only the last
+    // window is used as history, which `append_deflate_dict` applies.
+    let dict_id = adler32(dictionary);
     out.extend_from_slice(&zlib_header(!dictionary.is_empty()));
     if !dictionary.is_empty() {
-        out.extend_from_slice(&adler32(dictionary).to_be_bytes());
+        out.extend_from_slice(&dict_id.to_be_bytes());
     }
     append_deflate_dict(data, dictionary, out);
     out.extend_from_slice(&adler32(data).to_be_bytes());
@@ -1551,6 +1553,7 @@ pub fn zlib_decompress_into_dict(
     if data[0] >> 4 > 7 || u16::from_be_bytes([data[0], data[1]]) % 31 != 0 {
         return Err("zlib: invalid header".into());
     }
+    let dict_id = adler32(dictionary);
     let dictionary = window_dictionary(dictionary);
     let mut pos = 2;
     if data[1] & 0x20 != 0 {
@@ -1558,7 +1561,7 @@ pub fn zlib_decompress_into_dict(
             return Err("zlib: preset dictionary required".into());
         }
         let id = data.get(pos..pos + 4).ok_or("zlib: truncated dictionary id")?;
-        if id != adler32(dictionary).to_be_bytes() {
+        if id != dict_id.to_be_bytes() {
             return Err("zlib: incorrect dictionary".into());
         }
         pos += 4;
@@ -1693,6 +1696,19 @@ mod tests {
         zlib_decompress_into_dict(&wrapped, dictionary, &mut out).unwrap();
         assert_eq!(out, data);
         assert!(zlib_decompress(&wrapped).unwrap_err().contains("dictionary"));
+    }
+
+    #[test]
+    fn zlib_dictionary_id_uses_the_full_dictionary() {
+        let dictionary: Vec<u8> = (0..40000).map(|i| ((i * 17 + 3) % 256) as u8).collect();
+        let data = b"hello world";
+        let mut wrapped = Vec::new();
+        zlib_compress_into_dict(data, &dictionary, &mut wrapped);
+        assert_eq!(&wrapped[2..6], &adler32(&dictionary).to_be_bytes());
+        assert_ne!(&wrapped[2..6], &adler32(&dictionary[dictionary.len() - 32768..]).to_be_bytes());
+        let mut out = Vec::new();
+        zlib_decompress_into_dict(&wrapped, &dictionary, &mut out).unwrap();
+        assert_eq!(out, data);
     }
 
     #[test]

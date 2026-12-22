@@ -948,22 +948,35 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn inflate_into(data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    inflate_into_dict(data, &[], out)
+}
+
+pub fn inflate_into_dict(data: &[u8], dictionary: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     out.clear();
-    inflate_stream(data, out).map(|_| ())
+    let dictionary = window_dictionary(dictionary);
+    out.extend_from_slice(dictionary);
+    inflate_stream_from(data, out, 0)?;
+    out.drain(..dictionary.len());
+    Ok(())
 }
 
 // Append one independent stream and report its exact byte length, excluding
 // any bytes prefetched from a wrapper trailer by the Huffman decoder.
+#[cfg(test)]
 fn inflate_stream(data: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
-    inflate_checked::<false>(data, out).map(|(size, _)| size)
+    inflate_stream_from(data, out, out.len())
+}
+
+fn inflate_stream_from(data: &[u8], out: &mut Vec<u8>, stream_start: usize) -> Result<usize, String> {
+    inflate_checked::<false>(data, out, stream_start).map(|(size, _)| size)
 }
 fn inflate_checked<const GZIP: bool>(
     data: &[u8],
     out: &mut Vec<u8>,
+    stream_start: usize,
 ) -> Result<(usize, u32), String> {
     let mut checked = out.len();
     let mut crc = 0;
-    let stream_start = out.len();
     let mut reader = BitReader::new(data);
     loop {
         let final_block = reader.bit()?;
@@ -1256,19 +1269,45 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn deflate_into(data: &[u8], out: &mut Vec<u8>) {
+    deflate_into_dict(data, &[], out);
+}
+
+pub fn deflate_into_dict(data: &[u8], dictionary: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    append_deflate(data, out);
+    append_deflate_dict(data, dictionary, out);
 }
 
 fn append_deflate(data: &[u8], out: &mut Vec<u8>) {
-    if data.len() >= 4096 {
-        return encode::encode(data, out);
+    append_deflate_dict(data, &[], out);
+}
+
+fn append_deflate_dict(data: &[u8], dictionary: &[u8], out: &mut Vec<u8>) {
+    let dictionary = window_dictionary(dictionary);
+    if dictionary.is_empty() {
+        if data.len() >= 4096 {
+            return encode::encode(data, out);
+        }
+        let start = out.len();
+        MATCHES.with_borrow_mut(|matches| encode_block(data, out, matches));
+        if out.len() - start > data.len() + 5 {
+            out.truncate(start);
+            encode::stored(&mut BitWriter::new(out), data, true);
+        }
+        return;
     }
     let start = out.len();
-    MATCHES.with_borrow_mut(|matches| encode_block(data, out, matches));
+    MATCHES.with_borrow_mut(|matches| encode_block_with_dict(data, dictionary, out, matches));
     if out.len() - start > data.len() + 5 {
         out.truncate(start);
         encode::stored(&mut BitWriter::new(out), data, true);
+    }
+}
+
+fn window_dictionary(dictionary: &[u8]) -> &[u8] {
+    if dictionary.len() > WINDOW {
+        &dictionary[dictionary.len() - WINDOW..]
+    } else {
+        dictionary
     }
 }
 
@@ -1357,6 +1396,102 @@ fn encode_block(data: &[u8], out: &mut Vec<u8>, matches: &mut MatchFinder) {
     w.finish()
 }
 
+fn encode_block_with_dict(
+    data: &[u8],
+    dictionary: &[u8],
+    out: &mut Vec<u8>,
+    matches: &mut MatchFinder,
+) {
+    let mut window = Vec::with_capacity(dictionary.len() + data.len());
+    window.extend_from_slice(dictionary);
+    window.extend_from_slice(data);
+    let start = dictionary.len();
+    let n = window.len();
+    let mut w = BitWriter::new(out);
+    w.write(1, 1); // BFINAL = 1 (single block)
+    w.write(1, 2); // BTYPE = 01 (fixed Huffman)
+
+    let emit_literal = |w: &mut BitWriter, byte: u8| {
+        let (code, len) = fixed_lit_code(byte as u16);
+        w.write_code(code, len);
+    };
+
+    let base = matches.begin(n);
+    for i in 0..start {
+        if i + MIN_MATCH <= n {
+            matches.insert(hash3(&window, i), base + i);
+        }
+    }
+    let mut i = start;
+    while i < n {
+        let mut best_len = 0;
+        let mut best_dist = 0;
+        if i + MIN_MATCH <= n {
+            let h = hash3(&window, i);
+            let mut pos = matches.head[h];
+            let oldest = base + i.saturating_sub(WINDOW);
+            let mut chain = 0;
+            while pos >= oldest && chain < 128 {
+                let cand = pos - base;
+                let max_len = (n - i).min(MAX_MATCH);
+                let mut len = 0;
+                if window[cand..cand + max_len] == window[i..i + max_len] {
+                    len = max_len;
+                } else {
+                    while len < max_len && window[cand + len] == window[i + len] {
+                        len += 1;
+                    }
+                }
+                if len > best_len {
+                    best_len = len;
+                    best_dist = i - cand;
+                    if len >= max_len {
+                        break;
+                    }
+                }
+                pos = matches.prev[pos % WINDOW];
+                chain += 1;
+            }
+            matches.insert(h, base + i);
+        }
+
+        if best_len >= MIN_MATCH {
+            let (lsym, lextra, lbits) = length_symbol(best_len);
+            let (lcode, lcodelen) = fixed_lit_code(lsym);
+            w.write_code(lcode, lcodelen);
+            if lbits > 0 {
+                w.write(lextra, lbits);
+            }
+            let (dsym, dextra, dbits) = dist_symbol(best_dist);
+            w.write_code(dsym as u32, 5);
+            if dbits > 0 {
+                w.write(dextra, dbits);
+            }
+            let end = i + best_len;
+            if end + MIN_MATCH > n {
+                i = end;
+                continue;
+            }
+            let mut j = i + 1;
+            if best_dist < best_len {
+                j = j.max(end - best_dist.max(2));
+            }
+            while j < end {
+                let h = hash3(&window, j);
+                matches.insert(h, base + j);
+                j += 1;
+            }
+            i = end;
+        } else {
+            emit_literal(&mut w, window[i]);
+            i += 1;
+        }
+    }
+    let (code, len) = fixed_lit_code(256);
+    w.write_code(code, len);
+    w.finish()
+}
+
 // ---- zlib / gzip framing ----------------------------------------------------------------------
 
 pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
@@ -1366,10 +1501,30 @@ pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn zlib_compress_into(data: &[u8], out: &mut Vec<u8>) {
+    zlib_compress_into_dict(data, &[], out);
+}
+
+pub fn zlib_compress_into_dict(data: &[u8], dictionary: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    out.extend_from_slice(&[0x78, 0x9c]); // CMF/FLG (deflate, default window, default level)
-    append_deflate(data, out);
+    let dictionary = window_dictionary(dictionary);
+    out.extend_from_slice(&zlib_header(!dictionary.is_empty()));
+    if !dictionary.is_empty() {
+        out.extend_from_slice(&adler32(dictionary).to_be_bytes());
+    }
+    append_deflate_dict(data, dictionary, out);
     out.extend_from_slice(&adler32(data).to_be_bytes());
+}
+
+fn zlib_header(dictionary: bool) -> [u8; 2] {
+    let cmf = 0x78u8;
+    let mut flg = if dictionary { 0x20 | (2 << 6) } else { 2 << 6 };
+    let mut header = u16::from_be_bytes([cmf, flg]);
+    let rem = header % 31;
+    if rem != 0 {
+        header += 31 - rem;
+        flg = header as u8;
+    }
+    [cmf, flg]
 }
 
 pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -1379,6 +1534,14 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn zlib_decompress_into(data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    zlib_decompress_into_dict(data, &[], out)
+}
+
+pub fn zlib_decompress_into_dict(
+    data: &[u8],
+    dictionary: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     if data.len() < 6 {
         return Err("zlib: input too short".into());
     }
@@ -1388,11 +1551,22 @@ pub fn zlib_decompress_into(data: &[u8], out: &mut Vec<u8>) -> Result<(), String
     if data[0] >> 4 > 7 || u16::from_be_bytes([data[0], data[1]]) % 31 != 0 {
         return Err("zlib: invalid header".into());
     }
+    let dictionary = window_dictionary(dictionary);
+    let mut pos = 2;
     if data[1] & 0x20 != 0 {
-        return Err("zlib: preset dictionary required".into());
+        if dictionary.is_empty() {
+            return Err("zlib: preset dictionary required".into());
+        }
+        let id = data.get(pos..pos + 4).ok_or("zlib: truncated dictionary id")?;
+        if id != adler32(dictionary).to_be_bytes() {
+            return Err("zlib: incorrect dictionary".into());
+        }
+        pos += 4;
     }
     out.clear();
-    let end = 2 + inflate_stream(&data[2..], out)?;
+    out.extend_from_slice(dictionary);
+    let end = pos + inflate_stream_from(&data[pos..], out, 0)?;
+    out.drain(..dictionary.len());
     let trailer = data.get(end..end + 4).ok_or("zlib: truncated Adler-32")?;
     if trailer != adler32(out).to_be_bytes() {
         return Err("zlib: Adler-32 mismatch".into());
@@ -1477,7 +1651,7 @@ fn gzip_member(data: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
         return Err("gzip: truncated".into());
     }
     let start = out.len();
-    let (used, crc) = inflate_checked::<true>(&data[pos..], out)?;
+    let (used, crc) = inflate_checked::<true>(&data[pos..], out, start)?;
     pos += used;
     let trailer = data.get(pos..pos + 8).ok_or("gzip: truncated trailer")?;
     let member = &out[start..];
@@ -1498,6 +1672,27 @@ mod tests {
         assert_eq!(inflate(&deflate(data)).unwrap(), data, "raw deflate");
         assert_eq!(zlib_decompress(&zlib_compress(data)).unwrap(), data, "zlib");
         assert_eq!(gzip_decompress(&gzip_compress(data)).unwrap(), data, "gzip");
+    }
+
+    #[test]
+    fn preset_dictionary_roundtrip() {
+        let dictionary = b"hello world hello world";
+        let data = b"hello world";
+        let mut raw = Vec::new();
+        deflate_into_dict(data, dictionary, &mut raw);
+        assert_ne!(raw, deflate(data));
+        let mut out = Vec::new();
+        inflate_into_dict(&raw, dictionary, &mut out).unwrap();
+        assert_eq!(out, data);
+        inflate_into_dict(&[0x43, 0x62, 0x02, 0x00], dictionary, &mut out).unwrap();
+        assert_eq!(out, data);
+
+        let mut wrapped = Vec::new();
+        zlib_compress_into_dict(data, dictionary, &mut wrapped);
+        assert_eq!(wrapped[1] & 0x20, 0x20);
+        zlib_decompress_into_dict(&wrapped, dictionary, &mut out).unwrap();
+        assert_eq!(out, data);
+        assert!(zlib_decompress(&wrapped).unwrap_err().contains("dictionary"));
     }
 
     #[test]

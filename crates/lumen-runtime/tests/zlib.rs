@@ -53,3 +53,40 @@ fn sync_results_survive_reuse_errors_and_nested_calls() {
         panic!("{name}: {message}");
     }
 }
+
+#[test]
+fn raw_and_zlib_honor_preset_dictionary() {
+    let mut rt = Runtime::new();
+    let source = r#"
+        const z = require("node:zlib");
+        const dictionary = Buffer.from("hello world hello world");
+        const data = Buffer.from("hello world");
+        const raw = z.deflateRawSync(data, { dictionary });
+        const plain = z.deflateRawSync(data);
+        if (raw.equals(plain))
+            throw new Error("deflateRawSync ignored the preset dictionary");
+        if (z.inflateRawSync(raw, { dictionary }).toString() !== "hello world")
+            throw new Error("inflateRawSync did not use the preset dictionary");
+        // Node 26 encodes this payload with the dictionary as 43620200.
+        if (
+            z.inflateRawSync(Buffer.from("43620200", "hex"), { dictionary }).toString() !==
+            "hello world"
+        )
+            throw new Error("inflateRawSync rejected a Node dictionary stream");
+        let missing = false;
+        try { z.inflateRawSync(raw); } catch (_) { missing = true; }
+        if (!missing)
+            throw new Error("inflateRawSync accepted a dictionary stream without the dictionary");
+
+        const wrapped = z.deflateSync(data, { dictionary });
+        if (z.inflateSync(wrapped, { dictionary }).toString() !== "hello world")
+            throw new Error("inflateSync did not use the preset dictionary");
+        let missingWrapped = false;
+        try { z.inflateSync(wrapped); } catch (_) { missingWrapped = true; }
+        if (!missingWrapped)
+            throw new Error("inflateSync accepted a dictionary stream without the dictionary");
+    "#;
+    if let Completion::Throw { name, message } = rt.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+}

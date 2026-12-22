@@ -855,10 +855,13 @@ __builtins.set("tty", {
   const toBuf = (input, enc) => (input instanceof Uint8Array ? input : Buffer.from(input, enc));
   const sync = (fn) => (input) => Buffer.from(fn(toBuf(input)));
   const asyncOf = (syncFn) => (input, opts, cb) => {
-    if (typeof opts === "function") cb = opts;
+    if (typeof opts === "function") {
+      cb = opts;
+      opts = undefined;
+    }
     queueMicrotask(() => {
       try {
-        cb(null, syncFn(input));
+        cb(null, syncFn(input, opts));
       } catch (e) {
         cb(e);
       }
@@ -880,6 +883,7 @@ __builtins.set("tty", {
           constructor(options) {
             super(options);
             this._chunks = [];
+            this._options = options;
           }
           _transform(chunk, enc, next) {
             this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc));
@@ -887,7 +891,7 @@ __builtins.set("tty", {
           }
           _flush(done) {
             try {
-              this.push(syncFn(Buffer.concat(this._chunks)));
+              this.push(syncFn(Buffer.concat(this._chunks), this._options));
               done();
             } catch (e) {
               done(e);
@@ -907,7 +911,14 @@ __builtins.set("tty", {
 
   for (const [name, fn] of Object.entries(codecs)) {
     const cap = name[0].toUpperCase() + name.slice(1);
-    const syncFn = fn ? sync(fn) : __zlib.bindSync(name, Buffer.prototype, toBuf);
+    const native = fn ? null : __zlib.bindSync(name, Buffer.prototype, toBuf);
+    const syncFn = fn
+      ? sync(fn)
+      : (input, options) => {
+          const dictionary =
+            options && options.dictionary != null ? toBuf(options.dictionary) : undefined;
+          return Buffer.from(native(toBuf(input), dictionary));
+        };
     zlib[`${name}Sync`] = syncFn;
     zlib[name] = asyncOf(syncFn);
     // Gzip / Gunzip / Deflate / Inflate / DeflateRaw / InflateRaw (+ their create* factories).

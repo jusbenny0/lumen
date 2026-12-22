@@ -1290,44 +1290,65 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     let [Value::Str(name), proto, convert] = args else {
         return Err(ctx.make_error("TypeError", "invalid codec binding"));
     };
-    let codec: fn(&[u8], &mut Vec<u8>) -> Result<(), String> = match name.as_ref() {
-        "deflate" => |data, out| {
-            zlib_compress_into(data, out);
+    let codec: fn(&[u8], &[u8], &mut Vec<u8>) -> Result<(), String> = match name.as_ref() {
+        "deflate" => |data, dictionary, out| {
+            zlib_compress_into_dict(data, dictionary, out);
             Ok(())
         },
-        "gzip" => |data, out| {
+        "gzip" => |data, _dictionary, out| {
             gzip_compress_into(data, out);
             Ok(())
         },
-        "deflateRaw" => |data, out| {
-            deflate_into(data, out);
+        "deflateRaw" => |data, dictionary, out| {
+            deflate_into_dict(data, dictionary, out);
             Ok(())
         },
-        "inflate" => zlib_decompress_into,
-        "gunzip" => gzip_decompress_into,
-        "inflateRaw" => inflate_into,
+        "inflate" => zlib_decompress_into_dict,
+        "gunzip" => |data, _dictionary, out| gzip_decompress_into(data, out),
+        "inflateRaw" => inflate_into_dict,
         _ => return Err(ctx.make_error("TypeError", "unknown codec")),
     };
     let proto = proto.clone();
     let convert = convert.clone();
     Ok(ctx.new_native_fn(
-        &format!("{name}Sync"), 1, std::rc::Rc::new(move |ctx, _, args| {
+        &format!("{name}Sync"), 2, std::rc::Rc::new(move |ctx, _, args| {
             let input = args.first().unwrap_or(&Value::Undefined);
             let converted;
             let bytes = if let Some(bytes) = ctx.uint8array_bytes(input) {
-                bytes
+                bytes.into_owned()
             } else {
                 converted = ctx.invoke(convert.clone(), Value::Undefined, std::slice::from_ref(input))?;
                 let Some(bytes) = ctx.uint8array_bytes(&converted) else {
                     return Err(ctx.make_error("TypeError", "zlib expects a Buffer/TypedArray"));
                 };
-                bytes
+                bytes.into_owned()
+            };
+            let dictionary = match args.get(1) {
+                None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
+                Some(value) => {
+                    if let Some(bytes) = ctx.uint8array_bytes(value) {
+                        bytes.into_owned()
+                    } else {
+                        let converted = ctx.invoke(
+                            convert.clone(),
+                            Value::Undefined,
+                            std::slice::from_ref(value),
+                        )?;
+                        let Some(bytes) = ctx.uint8array_bytes(&converted) else {
+                            return Err(ctx.make_error(
+                                "TypeError",
+                                "zlib dictionary must be a Buffer/TypedArray",
+                            ));
+                        };
+                        bytes.into_owned()
+                    }
+                }
             };
             thread_local! {
                 static OUTPUT: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
             }
             let mut out = OUTPUT.take();
-            if let Err(e) = codec(&bytes, &mut out) {
+            if let Err(e) = codec(&bytes, &dictionary, &mut out) {
                 return Err(ctx.make_error("Error", e));
             }
             // Transfer large allocations into the Buffer. Only small
